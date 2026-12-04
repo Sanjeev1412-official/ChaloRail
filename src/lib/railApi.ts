@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { getCached, setCached } from "@/lib/cache";
 import { classifyCoachCode } from "@/lib/coachUtils";
-import { fetchConfirmTktSchedule } from "@/lib/confirmtktApi";
+import {
+  fetchConfirmTktAvailability,
+  fetchConfirmTktMonthlyAvailability,
+  fetchConfirmTktSchedule,
+} from "@/lib/confirmtktApi";
 import { sanitizePublicErrorMessage } from "@/lib/railErrors";
 import type {
   AvailabilityStatusType,
@@ -202,7 +206,13 @@ async function fetchRailyatriJson(url: string): Promise<unknown> {
       response = await fetch(url, {
         cache: "no-store",
         signal: AbortSignal.timeout(10000),
-        headers: { accept: "application/json" },
+        headers: {
+          accept: "application/json",
+          "user-agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          referer: "https://www.railyatri.in/",
+          origin: "https://www.railyatri.in",
+        },
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network error contacting Railyatri";
@@ -232,11 +242,17 @@ async function fetchRailyatriJson(url: string): Promise<unknown> {
   });
 }
 
+let pythonChartRuntimeUnavailable = false;
+const CHART_UNAVAILABLE_MESSAGE = "Live reservation chart vacancies are unavailable right now.";
+
 async function fetchIrctcChartJson(
   endpoint: "trainComposition" | "vacantBerth" | "vacantBerthBatch" | "trainCompositionAndVacant",
   payload: Record<string, unknown>,
   timeoutMs = 18000
 ): Promise<Record<string, unknown>> {
+  if (pythonChartRuntimeUnavailable) {
+    throw new RailApiError("UPSTREAM_ERROR", 503, CHART_UNAVAILABLE_MESSAGE);
+  }
   const inflightKey = `irctc:${endpoint}:${JSON.stringify(payload)}`;
   return coalesce(inflightKey, async () => {
     const python = process.env.PYTHON_EXECUTABLE?.trim() || (process.platform === "win32" ? "python" : "python3");
@@ -244,7 +260,7 @@ async function fetchIrctcChartJson(
     let responseText: string;
     try {
       responseText = await new Promise<string>((resolve, reject) => {
-        const child = spawn(python, [scriptPath, endpoint], {
+        const child = spawn(/*turbopackIgnore: true*/ python, [scriptPath, endpoint], {
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
         });
@@ -261,7 +277,11 @@ async function fetchIrctcChartJson(
         child.stderr.on("data", (chunk: string) => { stderr += chunk; });
         child.on("error", (err) => {
           clearTimeout(timeout);
-          reject(new Error(`Could not start Python curl_cffi client: ${err.message}`));
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "ENOENT") {
+            pythonChartRuntimeUnavailable = true;
+          }
+          reject(new Error(CHART_UNAVAILABLE_MESSAGE));
         });
         child.on("close", (code) => {
           clearTimeout(timeout);
@@ -270,7 +290,12 @@ async function fetchIrctcChartJson(
             return;
           }
           if (code !== 0) {
-            reject(new Error(stderr.trim() || `curl_cffi exited with code ${code ?? "unknown"}.`));
+            if (/No module named ['"]curl_cffi['"]|python.*not found/i.test(stderr)) {
+              pythonChartRuntimeUnavailable = true;
+              reject(new Error(CHART_UNAVAILABLE_MESSAGE));
+              return;
+            }
+            reject(new Error(stderr.trim() || "Live reservation chart request failed."));
             return;
           }
           resolve(stdout);
@@ -278,7 +303,7 @@ async function fetchIrctcChartJson(
         child.stdin.end(JSON.stringify(payload));
       });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : "Unknown IRCTC chart client error";
+      const rawMsg = err instanceof Error ? err.message : CHART_UNAVAILABLE_MESSAGE;
       const friendlyMsg =
         rawMsg.includes("curl: (28)") || rawMsg.toLowerCase().includes("timed out")
           ? "IRCTC chart service timed out."
@@ -1290,6 +1315,125 @@ export async function getTrainComposition(params: {
   });
 }
 
+function extractRailErrorInfo(err: unknown, fallbackMessage: string): {
+  message: string;
+  code: RailErrorCode;
+  status: number;
+} {
+  if (err instanceof RailApiError) {
+    return { message: err.message, code: err.code, status: err.status };
+  }
+  return {
+    message: err instanceof Error ? err.message : fallbackMessage,
+    code: "UPSTREAM_ERROR",
+    status: 502,
+  };
+}
+
+function parseSettledAvailabilityOutcome(
+  outcome: PromiseSettledResult<unknown>,
+  date: string,
+  classCode: string
+): {
+  targetRow?: Record<string, unknown>;
+  upstreamError?: string;
+  errorCode?: RailErrorCode;
+  errorStatus?: number;
+} {
+  if (outcome.status === "fulfilled") {
+    const availPayload = outcome.value;
+    const upstreamError =
+      availPayload && typeof availPayload === "object"
+        ? asString((availPayload as Record<string, unknown>).error) || undefined
+        : undefined;
+    return {
+      targetRow: findAvailabilityRow(availPayload, date, classCode),
+      upstreamError,
+    };
+  }
+  const info = extractRailErrorInfo(outcome.reason, "Availability lookup failed.");
+  return {
+    upstreamError: info.message,
+    errorCode: info.code,
+    errorStatus: info.status,
+  };
+}
+
+/**
+ * Queries ConfirmTkt availability endpoints as a real-data fallback
+ * when RailYatri returns no matching date row or fails in serverless runtimes.
+ */
+async function fetchConfirmTktAvailabilityRow(params: {
+  trainNo: string;
+  fromCode: string;
+  toCode: string;
+  date: string;
+  classCode: string;
+  quota: QuotaCode;
+}): Promise<Record<string, unknown> | undefined> {
+  if (process.env.CONFIRMTKT_API_KEY?.trim()) {
+    try {
+      const direct = await fetchConfirmTktAvailability({
+        trainNo: params.trainNo,
+        from: params.fromCode,
+        to: params.toCode,
+        date: params.date,
+        classCode: params.classCode,
+        quota: params.quota,
+      });
+      if (direct.statusText && direct.statusText !== "UNKNOWN") {
+        return {
+          current_status: direct.statusText,
+          ticket_fare: direct.fare,
+          confirm_probability: direct.prediction,
+          confirm_probability_percent: direct.predictionPercentage,
+        };
+      }
+    } catch {
+      // Fall through to keyless monthly availability lookup
+    }
+  }
+
+  try {
+    const monthly = await fetchConfirmTktMonthlyAvailability({
+      trainNo: params.trainNo,
+      from: params.fromCode,
+      to: params.toCode,
+      date: params.date,
+      classes: [params.classCode],
+      quota: params.quota,
+    });
+    if (!Array.isArray(monthly)) return undefined;
+
+    for (const item of monthly) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as Record<string, unknown>;
+      const classEntryRaw =
+        record[params.classCode] ??
+        Object.entries(record).find(([k]) => k.toUpperCase() === params.classCode)?.[1];
+      if (!classEntryRaw || typeof classEntryRaw !== "object") continue;
+
+      const entry = classEntryRaw as Record<string, unknown>;
+      const doj = asString(entry.Doj ?? entry.doj);
+      if (doj && !doj.startsWith(params.date)) continue;
+
+      const status = asString(entry.CurrentStatus ?? entry.currentStatus ?? entry.Status);
+      if (!status || /^UNKNOWN$/i.test(status)) continue;
+
+      return {
+        current_status: status,
+        ticket_fare: asNumber(entry.Fare ?? entry.fare),
+        confirm_probability: asString(entry.Prediction ?? entry.prediction) || undefined,
+        confirm_probability_percent: asNumber(entry.PredictionPercentage ?? entry.predictionPercentage),
+      };
+    }
+  } catch {
+    // Fallback exhausted
+  }
+
+  return undefined;
+}
+
 export async function getCoachAvailability(params: {
   trainNo: string;
   coachId: string;
@@ -1358,6 +1502,8 @@ export async function getCoachAvailability(params: {
 
   let targetRow: Record<string, unknown> | undefined;
   let availUpstreamError: string | undefined;
+  let availErrorCode: RailErrorCode | undefined;
+  let availErrorStatus: number | undefined;
 
   let chartComposition: TrainCompositionResponse | undefined;
   let vacantEntries: Array<Record<string, unknown>> = [];
@@ -1375,7 +1521,10 @@ export async function getCoachAvailability(params: {
       }
       targetRow = findAvailabilityRow(availPayload, date, classCode);
     } catch (err) {
-      availUpstreamError = err instanceof Error ? err.message : "Availability lookup failed.";
+      const info = extractRailErrorInfo(err, "Availability lookup failed.");
+      availUpstreamError = info.message;
+      availErrorCode = info.code;
+      availErrorStatus = info.status;
     }
   } else if (summaryOnly) {
     const [availOutcome, chartOutcome] = await Promise.allSettled([
@@ -1392,15 +1541,11 @@ export async function getCoachAvailability(params: {
       ),
     ]);
 
-    if (availOutcome.status === "fulfilled") {
-      const availPayload = availOutcome.value;
-      if (availPayload && typeof availPayload === "object") {
-        availUpstreamError = asString((availPayload as Record<string, unknown>).error) || undefined;
-      }
-      targetRow = findAvailabilityRow(availPayload, date, classCode);
-    } else {
-      availUpstreamError = availOutcome.reason instanceof Error ? availOutcome.reason.message : "Availability lookup failed.";
-    }
+    const parsedOutcome = parseSettledAvailabilityOutcome(availOutcome, date, classCode);
+    targetRow = parsedOutcome.targetRow;
+    availUpstreamError = parsedOutcome.upstreamError;
+    availErrorCode = parsedOutcome.errorCode;
+    availErrorStatus = parsedOutcome.errorStatus;
 
     if (chartOutcome.status === "fulfilled") {
       const wrapped = chartOutcome.value;
@@ -1473,22 +1618,18 @@ export async function getCoachAvailability(params: {
       getTrainRoute(trainNo),
     ]);
 
-    if (availOutcome.status === "fulfilled") {
-      const availPayload = availOutcome.value;
-      if (availPayload && typeof availPayload === "object") {
-        availUpstreamError = asString((availPayload as Record<string, unknown>).error) || undefined;
-      }
-      targetRow = findAvailabilityRow(availPayload, date, classCode);
-    } else {
-      availUpstreamError = availOutcome.reason instanceof Error ? availOutcome.reason.message : "Availability lookup failed.";
-    }
-
     if (routeOutcome.status === "fulfilled") {
       stationOrder = resolveStationSequence(routeOutcome.value.data);
     } else {
       stationOrderError =
         routeOutcome.reason instanceof Error ? routeOutcome.reason.message : "Could not load train route.";
     }
+
+    const parsedOutcome = parseSettledAvailabilityOutcome(availOutcome, date, classCode);
+    targetRow = parsedOutcome.targetRow;
+    availUpstreamError = parsedOutcome.upstreamError;
+    availErrorCode = parsedOutcome.errorCode;
+    availErrorStatus = parsedOutcome.errorStatus;
 
     if (compOutcome.status === "fulfilled") {
       chartComposition = compOutcome.value.data;
@@ -1550,6 +1691,23 @@ export async function getCoachAvailability(params: {
     }
   }
 
+  if (!targetRow) {
+    const fallbackRow = await fetchConfirmTktAvailabilityRow({
+      trainNo,
+      fromCode,
+      toCode,
+      date,
+      classCode,
+      quota,
+    });
+    if (fallbackRow) {
+      targetRow = fallbackRow;
+      availUpstreamError = undefined;
+      availErrorCode = undefined;
+      availErrorStatus = undefined;
+    }
+  }
+
   let statusText = targetRow
     ? asString(
         targetRow.current_status ?? targetRow.availability_status ?? targetRow.availablity_status ?? targetRow.avail_status ?? targetRow.status ?? targetRow.availability ?? targetRow.availibility ?? targetRow[`Class - ${classCode}`] ?? targetRow.seat_avl_text,
@@ -1583,12 +1741,41 @@ export async function getCoachAvailability(params: {
   const chartPrepared = Boolean(chartComposition?.chartPrepared && hasVacantData);
 
   if (!targetRow && !chartComposition) {
-    throw new RailApiError(
-      "NOT_FOUND",
-      404,
-      availUpstreamError ||
-        `No availability data returned for train ${trainNo} (${classCode}) on ${date}.`
-    );
+    // In summary mode (especially serverless hosts without chart Python runtime),
+    // verify if the train itself exists via RailWise before returning 404.
+    if (summaryOnly) {
+      try {
+        const compRes = await getTrainComposition({
+          trainNo,
+          date,
+          boardingStation: fromCode,
+          toStation: toCode,
+          skipBatchVacancies: true,
+        });
+        chartComposition = compRes.data;
+        if (!chartError && compRes.data.chartPrepared === undefined) {
+          chartError = CHART_UNAVAILABLE_MESSAGE;
+        }
+      } catch {
+        // Keep original error handling below if train composition is also missing
+      }
+    }
+
+    if (!targetRow && !chartComposition) {
+      if (availErrorCode && availErrorCode !== "NOT_FOUND") {
+        throw new RailApiError(
+          availErrorCode,
+          availErrorStatus ?? 502,
+          availUpstreamError || "Live seat availability service is temporarily unreachable."
+        );
+      }
+      throw new RailApiError(
+        "NOT_FOUND",
+        404,
+        availUpstreamError ||
+          `No availability data returned for train ${trainNo} (${classCode}) on ${date}.`
+      );
+    }
   }
 
   const summaryByCoach = chartPrepared
@@ -1670,9 +1857,9 @@ export async function getCoachAvailability(params: {
           : `No chart-listed vacant berths for Coach ${coachId} from ${fromCode} to ${toCode}.`
         : `${vacantSeats.length} chart-listed berth(s) cover ${fromCode} to ${toCode} in Coach ${coachId}. IRCTC assigns the berth at booking.`
       : !targetRow
-      ? `Advance seat availability was not returned for ${trainNo} (${classCode}) on ${date}${availUpstreamError ? ` (${availUpstreamError})` : ""}, and the reservation chart is not prepared yet. Showing 2D/3D coach layout preview.`
+      ? `Advance seat availability was not returned for ${trainNo} (${classCode}) on ${date}${availUpstreamError ? ` (${sanitizePublicErrorMessage(availUpstreamError, availErrorCode)})` : ""}, and the reservation chart is not prepared yet. Showing 2D/3D coach layout preview.`
       : chartError
-      ? `Live chart vacancies could not be loaded: ${chartError}. Seat selections are for reference only.`
+      ? `${chartError} Seat selections are for reference only.`
       : "The second chart is not prepared yet. Seat selections are for reference only; IRCTC assigns the berth at booking.";
 
   const result: CoachAvailabilityResponse = {

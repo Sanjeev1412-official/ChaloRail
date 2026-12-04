@@ -18,7 +18,7 @@ export class RailApiError extends Error {
 }
 
 const INTERNAL_LEAK_PATTERN =
-  /railyatri|railwise|railjournal|confirmtkt|rapidapi|irctc1|https?:\/\/|\bRAPIDAPI_KEY\b|\bCONFIRMTKT_API_KEY\b|\.env/i;
+  /railyatri|railwise|railjournal|confirmtkt|rapidapi|irctc1|curl_cffi|python3?|enoent|spawn\s+|https?:\/\/|\bRAPIDAPI_KEY\b|\bCONFIRMTKT_API_KEY\b|\.env/i;
 
 /**
  * Strips upstream provider names, URLs, and environment variable names
