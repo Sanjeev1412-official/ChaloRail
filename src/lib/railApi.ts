@@ -1,5 +1,4 @@
-import { spawn } from "node:child_process";
-import path from "node:path";
+import { Impit } from "impit";
 import { getCached, setCached } from "@/lib/cache";
 import { classifyCoachCode } from "@/lib/coachUtils";
 import {
@@ -242,83 +241,192 @@ async function fetchRailyatriJson(url: string): Promise<unknown> {
   });
 }
 
-let pythonChartRuntimeUnavailable = false;
 const CHART_UNAVAILABLE_MESSAGE = "Live reservation chart vacancies are unavailable right now.";
+const IRCTC_CHART_BASE_URL = "https://www.irctc.co.in/online-charts/api";
+const IRCTC_CHART_HEADERS = {
+  "Content-Type": "application/json",
+  Origin: "https://railchart.in",
+  Referer: "https://railchart.in/",
+};
+
+let sharedImpitClient: Impit | null = null;
+function getImpitClient(): Impit {
+  if (!sharedImpitClient) {
+    sharedImpitClient = new Impit({
+      browser: "chrome",
+      timeout: 8000,
+    });
+  }
+  return sharedImpitClient;
+}
+
+async function postIrctcChartEndpoint(
+  endpoint: "trainComposition" | "vacantBerth",
+  body: Record<string, unknown>,
+  timeoutMs = 6000,
+  attempts = 2
+): Promise<{ status: number; payload: unknown }> {
+  const client = getImpitClient();
+  const url = `${IRCTC_CHART_BASE_URL}/${endpoint}`;
+  let lastError: unknown;
+
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const response = await client.fetch(url, {
+        method: "POST",
+        headers: IRCTC_CHART_HEADERS,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await response.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { _response_text: text.slice(0, 2000) };
+      }
+      if (response.status < 500 || i === attempts - 1) {
+        return { status: response.status, payload: parsed };
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(CHART_UNAVAILABLE_MESSAGE);
+}
 
 async function fetchIrctcChartJson(
   endpoint: "trainComposition" | "vacantBerth" | "vacantBerthBatch" | "trainCompositionAndVacant",
   payload: Record<string, unknown>,
   timeoutMs = 18000
 ): Promise<Record<string, unknown>> {
-  if (pythonChartRuntimeUnavailable) {
-    throw new RailApiError("UPSTREAM_ERROR", 503, CHART_UNAVAILABLE_MESSAGE);
-  }
   const inflightKey = `irctc:${endpoint}:${JSON.stringify(payload)}`;
   return coalesce(inflightKey, async () => {
-    const python = process.env.PYTHON_EXECUTABLE?.trim() || (process.platform === "win32" ? "python" : "python3");
-    const scriptPath = path.join(process.cwd(), "scripts", "irctc_chart.py");
-    let responseText: string;
+    let wrapped: { status: number; payload: unknown };
     try {
-      responseText = await new Promise<string>((resolve, reject) => {
-        const child = spawn(/*turbopackIgnore: true*/ python, [scriptPath, endpoint], {
-          stdio: ["pipe", "pipe", "pipe"],
-          windowsHide: true,
-        });
-        let stdout = "";
-        let stderr = "";
-        let timedOut = false;
-        const timeout = setTimeout(() => {
-          timedOut = true;
-          child.kill();
-        }, timeoutMs);
-        child.stdout.setEncoding("utf8");
-        child.stderr.setEncoding("utf8");
-        child.stdout.on("data", (chunk: string) => { stdout += chunk; });
-        child.stderr.on("data", (chunk: string) => { stderr += chunk; });
-        child.on("error", (err) => {
-          clearTimeout(timeout);
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === "ENOENT") {
-            pythonChartRuntimeUnavailable = true;
+      if (endpoint === "vacantBerthBatch") {
+        const classes = Array.isArray(payload.classes) ? payload.classes.map(String) : [];
+        const base = (payload.base && typeof payload.base === "object"
+          ? payload.base
+          : {}) as Record<string, unknown>;
+        const results: Record<string, { status: number; payload: unknown }> = {};
+
+        for (let i = 0; i < classes.length; i += 4) {
+          const chunk = classes.slice(i, i + 4);
+          const settled = await Promise.all(
+            chunk.map(async (cls) => {
+              try {
+                const res = await postIrctcChartEndpoint(
+                  "vacantBerth",
+                  { ...base, cls },
+                  Math.min(timeoutMs, 6000),
+                  2
+                );
+                return [cls, res] as const;
+              } catch (err) {
+                const message = err instanceof Error ? err.message : CHART_UNAVAILABLE_MESSAGE;
+                return [cls, { status: 502, payload: { error: message } }] as const;
+              }
+            })
+          );
+          for (const [cls, res] of settled) {
+            results[cls] = res;
           }
-          reject(new Error(CHART_UNAVAILABLE_MESSAGE));
-        });
-        child.on("close", (code) => {
-          clearTimeout(timeout);
-          if (timedOut) {
-            reject(new Error("IRCTC chart request timed out."));
-            return;
-          }
-          if (code !== 0) {
-            if (/No module named ['"]curl_cffi['"]|python.*not found/i.test(stderr)) {
-              pythonChartRuntimeUnavailable = true;
-              reject(new Error(CHART_UNAVAILABLE_MESSAGE));
-              return;
+        }
+        wrapped = { status: 200, payload: { results } };
+      } else if (endpoint === "trainCompositionAndVacant") {
+        const cls = asString(payload.cls).toUpperCase();
+        const compReq = {
+          trainNo: payload.trainNo,
+          jDate: payload.jDate,
+          boardingStation: payload.boardingStation,
+        };
+        const compResp = await postIrctcChartEndpoint(
+          "trainComposition",
+          compReq,
+          Math.min(timeoutMs, 3500),
+          1
+        );
+        const compBody =
+          compResp.payload && typeof compResp.payload === "object" && !Array.isArray(compResp.payload)
+            ? (compResp.payload as Record<string, unknown>)
+            : null;
+        let vacantResult: { status: number; payload: unknown } | null = null;
+
+        if (compResp.status === 200 && compBody && cls) {
+          const chartDto =
+            compBody.chartStatusResponseDto && typeof compBody.chartStatusResponseDto === "object"
+              ? (compBody.chartStatusResponseDto as Record<string, unknown>)
+              : {};
+          const { chartType } = resolveIrctcChartState(chartDto);
+          if (chartType !== undefined) {
+            const vReq: Record<string, unknown> = {
+              trainNo: compReq.trainNo,
+              boardingStation: compReq.boardingStation,
+              remoteStation:
+                compBody.remote ??
+                chartDto.remoteStationCode ??
+                compBody.from ??
+                compReq.boardingStation,
+              trainSourceStation:
+                compBody.from ?? compBody.trainSourceStation ?? compReq.boardingStation,
+              jDate: compBody.trainStartDate ?? compReq.jDate,
+              cls,
+              chartType,
+            };
+            try {
+              let vResp = await postIrctcChartEndpoint("vacantBerth", vReq, 4000, 1);
+              let vBody =
+                vResp.payload && typeof vResp.payload === "object" && !Array.isArray(vResp.payload)
+                  ? (vResp.payload as Record<string, unknown>)
+                  : null;
+              const chartOneFlag = asNumber(chartDto.chartOneFlag) ?? 0;
+              if (chartType === 2 && chartOneFlag > 0 && (!vBody || !Array.isArray(vBody.vbd) || vBody.vbd.length === 0)) {
+                const fallbackResp = await postIrctcChartEndpoint(
+                  "vacantBerth",
+                  { ...vReq, chartType: 1 },
+                  4000,
+                  1
+                );
+                const fallbackBody =
+                  fallbackResp.payload &&
+                  typeof fallbackResp.payload === "object" &&
+                  !Array.isArray(fallbackResp.payload)
+                    ? (fallbackResp.payload as Record<string, unknown>)
+                    : null;
+                if (fallbackBody && Array.isArray(fallbackBody.vbd) && fallbackBody.vbd.length > 0) {
+                  vResp = fallbackResp;
+                  vBody = fallbackBody;
+                }
+              }
+              vacantResult = vResp;
+            } catch (err) {
+              vacantResult = {
+                status: 502,
+                payload: { error: err instanceof Error ? err.message : CHART_UNAVAILABLE_MESSAGE },
+              };
             }
-            reject(new Error(stderr.trim() || "Live reservation chart request failed."));
-            return;
           }
-          resolve(stdout);
-        });
-        child.stdin.end(JSON.stringify(payload));
-      });
+        }
+        wrapped = {
+          status: compResp.status,
+          payload: {
+            composition: compResp.payload,
+            vacant: vacantResult,
+          },
+        };
+      } else {
+        wrapped = await postIrctcChartEndpoint(endpoint, payload, Math.min(timeoutMs, 8000), 2);
+      }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : CHART_UNAVAILABLE_MESSAGE;
-      const friendlyMsg =
-        rawMsg.includes("curl: (28)") || rawMsg.toLowerCase().includes("timed out")
-          ? "IRCTC chart service timed out."
-          : rawMsg.includes("curl:")
-          ? "IRCTC chart service is temporarily unreachable."
-          : rawMsg;
+      const friendlyMsg = rawMsg.toLowerCase().includes("timed out") || rawMsg.toLowerCase().includes("timeout")
+        ? "IRCTC chart service timed out."
+        : CHART_UNAVAILABLE_MESSAGE;
       throw new RailApiError("UPSTREAM_ERROR", 502, friendlyMsg);
     }
 
-    let wrapped: { status: number; payload: unknown };
-    try {
-      wrapped = JSON.parse(responseText) as { status: number; payload: unknown };
-    } catch {
-      throw new RailApiError("UPSTREAM_ERROR", 502, "curl_cffi returned an invalid chart response.");
-    }
     if (wrapped.status < 200 || wrapped.status >= 300) {
       throw new RailApiError("UPSTREAM_ERROR", 502, `IRCTC chart service returned HTTP ${wrapped.status}.`);
     }
