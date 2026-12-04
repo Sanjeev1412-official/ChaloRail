@@ -3,6 +3,7 @@ import path from "node:path";
 import { getCached, setCached } from "@/lib/cache";
 import { classifyCoachCode } from "@/lib/coachUtils";
 import { fetchConfirmTktSchedule } from "@/lib/confirmtktApi";
+import { sanitizePublicErrorMessage } from "@/lib/railErrors";
 import type {
   AvailabilityStatusType,
   CoachAvailabilityResponse,
@@ -1110,7 +1111,6 @@ export async function getTrainComposition(params: {
   }
 
   let coaches: CoachCompositionItem[] = [];
-  let source = "railwise";
 
   if (rwCoachOutcome.status === "fulfilled") {
     const rwPayload = rwCoachOutcome.value;
@@ -1139,7 +1139,6 @@ export async function getTrainComposition(params: {
 
   // Fallback to IRCTC coach list if RailWise had no record for this train
   if (coaches.length === 0 && irctcEntries.length > 0) {
-    source = "irctc_chart";
     coaches = irctcEntries
       .map((entry, idx) => {
         const row = entry as Record<string, unknown>;
@@ -1272,7 +1271,7 @@ export async function getTrainComposition(params: {
     trainType,
     coachType: detectedType,
     coaches,
-    source: irctcEntries.length > 0 && source === "railwise" ? "railwise+irctc_chart" : source,
+    source: "chalorail_live",
     trainStartDate,
     trainSourceStation,
     destinationStation: routeInfo?.destinationCode || undefined,
@@ -1936,7 +1935,7 @@ export async function getRunningStatus(
           delayMinutes,
           statusMessage: asString(
             curPos.train_status_last_location,
-            "Live status fetched from RailJournal Radar"
+            "Live status telemetry active"
           ),
           expectedPlatform,
           lastUpdated: asString(curPos.last_station_location_actual_time) || undefined,
@@ -2156,11 +2155,17 @@ export function toErrorResponse(err: unknown): {
   if (err instanceof RailApiError) {
     return {
       status: err.status,
-      body: { ok: false, errorCode: err.code, message: err.message },
+      body: {
+        ok: false,
+        errorCode: err.code,
+        message: sanitizePublicErrorMessage(err.message, err.code),
+      },
     };
   }
-  const message =
-    err instanceof Error ? err.message : "Unexpected error contacting rail API";
+  const message = sanitizePublicErrorMessage(
+    err instanceof Error ? err.message : "Live railway data unavailable.",
+    "UPSTREAM_ERROR"
+  );
   return {
     status: 500,
     body: { ok: false, errorCode: "UPSTREAM_ERROR", message },

@@ -10,6 +10,7 @@ import {
 import "./globals.css";
 import { Navbar } from "@/components/layout/Navbar";
 import { SearchTransitionLayer } from "@/components/common/SearchTransitionLayer";
+import { DevToolsGuard } from "@/components/common/DevToolsGuard";
 
 const instrumentSerif = Instrument_Serif({
   variable: "--font-instrument",
@@ -82,6 +83,7 @@ export default function RootLayout({
         </Suspense>
         <main className="relative z-10 flex-1 flex flex-col">{children}</main>
         <SearchTransitionLayer />
+        <DevToolsGuard />
       </body>
     </html>
   );

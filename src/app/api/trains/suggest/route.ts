@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { sanitizePublicErrorMessage } from "@/lib/railErrors";
 import { searchTrainSuggestions, TrainSuggestError } from "@/lib/trainSuggest";
 
 export async function GET(request: NextRequest) {
@@ -9,7 +10,11 @@ export async function GET(request: NextRequest) {
   } catch (err) {
     if (err instanceof TrainSuggestError) {
       return NextResponse.json(
-        { ok: false, errorCode: err.errorCode, message: err.message },
+        {
+          ok: false,
+          errorCode: err.errorCode,
+          message: sanitizePublicErrorMessage(err.message, err.errorCode),
+        },
         { status: err.status }
       );
     }
@@ -17,7 +22,10 @@ export async function GET(request: NextRequest) {
       {
         ok: false,
         errorCode: "UPSTREAM_ERROR",
-        message: err instanceof Error ? err.message : "Failed to fetch train suggestions.",
+        message: sanitizePublicErrorMessage(
+          err instanceof Error ? err.message : "",
+          "UPSTREAM_ERROR"
+        ),
       },
       { status: 500 }
     );

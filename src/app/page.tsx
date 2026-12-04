@@ -637,7 +637,7 @@ export default function HomePage() {
 
             <div className="inline-flex items-center gap-2 self-start md:self-auto rounded-full border border-black/[0.08] bg-white px-3.5 py-1.5 font-mono-rail text-[11px] font-medium text-[#666666] shadow-2xs">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              RAILWISE · IRCTC CHART · RAILJOURNAL
+              CHALORAIL · LIVE TELEMETRY
             </div>
           </div>
         </div>

@@ -54,9 +54,9 @@ export function ApiStateBanner({
               }`}
             >
               {isMissingKey
-                ? "RapidAPI Key Required for Live Data"
+                ? "Live Telemetry Temporarily Unavailable"
                 : isRateLimited
-                ? "Indian Railways API Rate Limit Reached"
+                ? "Service Temporarily Busy"
                 : "Live Data Unavailable"}
             </h3>
             <p
@@ -66,16 +66,6 @@ export function ApiStateBanner({
             >
               {message}
             </p>
-            {isMissingKey && (
-              <p
-                className={`mt-2 font-mono-rail text-xs ${
-                  isLight ? "text-amber-800" : "text-amber-200/90"
-                }`}
-              >
-                Set RAPIDAPI_KEY=&quot;your_key&quot; in .env.local and restart
-                the server.
-              </p>
-            )}
           </div>
         </div>
 
